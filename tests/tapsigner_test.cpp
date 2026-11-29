@@ -147,6 +147,8 @@ TEST_CASE("backup then change cvc") {
           tap_protocol::Bytes2Hex(backupResp["data"].get<json::binary_t>()));
   CHECK(!backupResp["data"].get<json::binary_t>().empty());
 
+  CHECK_THROWS_AS(tapsigner.Change("654321", ""),
+                  tap_protocol::TapProtoException);
   json changeResp = tapsigner.Change("654321", "123456");
   MESSAGE("change:", changeResp.dump(2));
   CHECK(changeResp["success"] == true);
@@ -159,11 +161,7 @@ TEST_CASE("check certs") {
   std::unique_ptr<tap_protocol::Transport> tp =
       std::make_unique<CardEmulator>();
   tap_protocol::Tapsigner tapsigner(std::move(tp));
-  // emulator doesn't need certificate check
-#ifndef SKIP_CERTIFICATE_CHECK
-  CHECK_THROWS_AS({ tapsigner.CertificateCheck(); },
-                  tap_protocol::TapProtoException);
-#endif
+  CHECK(tapsigner.IsCertsChecked());
 }
 
 TEST_CASE("sign digest") {

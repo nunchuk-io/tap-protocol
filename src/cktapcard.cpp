@@ -80,8 +80,8 @@ json CKTapCard::Send(const json& msg) {
                             "Invalid transport");
   }
   auto resp = transport_->Send(msg);
-  if (auto card_nonce = resp.find("card_nonce"); card_nonce != std::end(resp)) {
-    card_nonce_ = *card_nonce;
+  if (resp.contains("card_nonce")) {
+    card_nonce_ = RequireBytes(resp, "card_nonce", CARD_NONCE_SIZE);
   }
 
   if (auto auth_delay = resp.find("auth_delay"); auth_delay != std::end(resp)) {
@@ -100,18 +100,30 @@ std::pair<Bytes, json> CKTapCard::SendAuth(const json& msg, const Bytes& cvc) {
   json send_msg = msg;
   const std::string cmd = send_msg.value("cmd", std::string{});
 
-  Bytes session_key;
-  if (!cvc.empty()) {
-    XCVC xcvc = CalcXCVC({std::begin(cmd), std::end(cmd)}, card_nonce_,
-                         card_pubkey_, cvc);
-    session_key = std::move(xcvc.session_key);
-    send_msg.merge_patch(xcvc);
+  if (cvc.empty()) {
+    if (cmd == "status" || cmd == "certs" || cmd == "check" || cmd == "nfc" ||
+        cmd == "wait" ||
+        (!is_tapsigner_ &&
+         (cmd == "dump" || cmd == "read" || cmd == "derive"))) {
+      return {{}, Send(msg)};
+    }
+    throw TapProtoException(TapProtoException::INVALID_CVC_LENGTH,
+                            "PIN required");
   }
+  if (!certs_checked_) CertificateCheck();
+  XCVC xcvc = CalcXCVC({std::begin(cmd), std::end(cmd)}, card_nonce_,
+                       card_pubkey_, cvc);
+  auto session_key = std::move(xcvc.session_key);
+  send_msg.merge_patch(xcvc);
 
   if (cmd == "sign") {
     send_msg["digest"] =
         json::binary_t(XORBytes(send_msg["digest"], session_key));
   } else if (cmd == "change") {
+    if (send_msg["data"].size() > session_key.size()) {
+      throw TapProtoException(TapProtoException::INVALID_CVC_LENGTH,
+                              "New PIN too long");
+    }
     session_key.resize(send_msg["data"].size());
     send_msg["data"] = json::binary_t(XORBytes(send_msg["data"], session_key));
   }
@@ -123,7 +135,16 @@ void CKTapCard::Update(const CKTapCard::StatusResponse& status) {
 }
 
 CKTapCard::StatusResponse CKTapCard::Status() {
-  auto st = Send({{"cmd", "status"}});
+  StatusResponse st = Send({{"cmd", "status"}});
+  if (st.card_nonce.size() != CARD_NONCE_SIZE ||
+      (!card_pubkey_.empty() &&
+       (st.pubkey != card_pubkey_ || st.tapsigner != is_tapsigner_ ||
+        st.ver != applet_version_ || st.testnet != is_testnet_ ||
+        st.proto != 1))) {
+    InvalidateCertificate();
+    throw TapProtoException(TapProtoException::INVALID_CARD,
+                            "Inconsistent card status");
+  }
   Update(st);
   return st;
 }
@@ -137,23 +158,21 @@ std::string CKTapCard::NFC() {
 }
 
 void CKTapCard::CertificateCheck(const Bytes& pubkey) {
-#ifdef SKIP_CERTIFICATE_CHECK
-  return;
-#endif
-  if (certs_checked_) {
+  if (certs_checked_ && pubkey.empty()) {
     return;
   }
-  const json st = Status();
+  InvalidateCertificate();
+  if (card_pubkey_.empty()) FirstLook();
   const json certs = Send({{"cmd", "certs"}});
-
+  const auto card_nonce = card_nonce_;
   const auto nonce = json::binary_t(PickNonce());
   const json check = Send({
       {"cmd", "check"},
       {"nonce", nonce},
   });
 
-  VerifyCerts(st["card_nonce"], st["pubkey"], nonce, certs["cert_chain"],
-              check["auth_sig"], pubkey);
+  VerifyCerts(card_nonce, card_pubkey_, nonce, certs.at("cert_chain"),
+              RequireBytes(check, "auth_sig", 64), pubkey);
   certs_checked_ = true;
 }
 
@@ -242,8 +261,8 @@ Bytes CKTapCard::Sign(const Bytes& digest, const std::string& cvc, int slot,
       const auto [_, resp] =
           SendAuth(request, {std::begin(cvc), std::end(cvc)});
 
-      const Bytes expect_pub = resp["pubkey"].get<json::binary_t>();
-      const Bytes sig = resp["sig"].get<json::binary_t>();
+      const auto& expect_pub = RequireBytes(resp, "pubkey", 33);
+      const auto& sig = RequireBytes(resp, "sig", 64);
 
       if (!CT_sig_verify(expect_pub, digest, sig)) {
         continue;
@@ -299,11 +318,12 @@ void from_json(const json& j, CKTapCard::StatusResponse& t) {
   t.proto = j.value("proto", t.proto);
   t.ver = j.value("ver", t.ver);
   t.birth = j.value("birth", t.birth);
-  t.slots = j.value("slots", std::vector<int>{0, 1});
+  t.tapsigner = j.value("tapsigner", t.tapsigner);
+  t.slots = j.value("slots",
+                    t.tapsigner ? std::vector<int>{0, 1} : std::vector<int>{});
   t.addr = j.value("addr", t.addr);
   t.pubkey = j.value("pubkey", t.pubkey);
   t.card_nonce = j.value("card_nonce", t.card_nonce);
-  t.tapsigner = j.value("tapsigner", t.tapsigner);
   t.testnet = j.value("testnet", t.testnet);
   t.num_backups = j.value("num_backups", t.num_backups);
   t.auth_delay = j.value("auth_delay", t.auth_delay);

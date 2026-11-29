@@ -1,17 +1,10 @@
 #include <algorithm>
-#include <cassert>
 #include <secp256k1.h>
 #include <secp256k1_ecdh.h>
 #include <secp256k1_recovery.h>
 #include "pubkey.h"
 #include "tap_protocol/secp256k1_utils.h"
 #include "tap_protocol/utils.h"
-
-#ifdef LIB_TAPPROTOCOL_USE_BITCOIN_RANDOM
-#include <span>
-void GetRandBytes(std::span<unsigned char> bytes) noexcept;
-void GetStrongRandBytes(std::span<unsigned char> bytes) noexcept;
-#endif
 
 namespace tap_protocol {
 
@@ -24,17 +17,15 @@ static constexpr int EC_SIGNATURE_LEN = 64;
 static secp256k1_context* get_secp256k1_context() {
   struct ContextHolder {
     secp256k1_context* ctx;
-    ContextHolder()
-        : ctx(secp256k1_context_create(SECP256K1_CONTEXT_SIGN |
-                                       SECP256K1_CONTEXT_VERIFY)) {
-#ifdef LIB_TAPPROTOCOL_USE_BITCOIN_RANDOM
-      Bytes random_bytes(32);
-      ::GetStrongRandBytes(random_bytes);
-      assert(secp256k1_context_randomize(ctx, random_bytes.data()));
-#else
-      Bytes random_bytes = RandomBytes(32);
-      assert(secp256k1_context_randomize(ctx, random_bytes.data()));
-#endif
+    ContextHolder() {
+      const auto seed = RandomBytes(32);
+      ctx = secp256k1_context_create(SECP256K1_CONTEXT_SIGN |
+                                     SECP256K1_CONTEXT_VERIFY);
+      if (!secp256k1_context_randomize(ctx, seed.data())) {
+        secp256k1_context_destroy(ctx);
+        throw TapProtoException(TapProtoException::DEFAULT_ERROR,
+                                "secp256k1 context randomization failed");
+      }
     }
     ContextHolder(const ContextHolder&) = delete;
     ContextHolder& operator=(const ContextHolder&) = delete;
@@ -66,6 +57,10 @@ std::pair<Bytes, Bytes> CT_pick_keypair() {
 }
 
 Bytes CT_ecdh(const Bytes& pubkey, const Bytes& privkey) {
+  if (privkey.size() != EC_PRIVATE_KEY_LEN || pubkey.empty()) {
+    throw TapProtoException(TapProtoException::ECDH_FAIL,
+                            "Invalid ECDH key length");
+  }
   Bytes result(SHA256_LEN);
   secp256k1_pubkey ecpub;
 
@@ -83,24 +78,15 @@ Bytes CT_ecdh(const Bytes& pubkey, const Bytes& privkey) {
   return result;
 }
 
-Bytes CT_sig_to_pubkey(const Bytes& pubkey, const Bytes& sig) {
-  assert(sig.size() == EC_SIGNATURE_RECOVERABLE_LEN);
+Bytes CT_sig_to_pubkey(const Bytes& digest, const Bytes& sig) {
+  if (digest.size() != SHA256_LEN ||
+      sig.size() != EC_SIGNATURE_RECOVERABLE_LEN || sig.front() < 27 ||
+      sig.front() > 42) {
+    throw TapProtoException(TapProtoException::SIG_TO_PUBKEY_FAIL,
+                            "Invalid digest or recoverable signature");
+  }
   Bytes result(EC_PUBLIC_KEY_LEN);
-
-  const auto rec_id_from_header = [](int header) -> int {
-    int header_num = header & 0xff;
-    if (header_num >= 39) {
-      header_num -= 12;
-    } else if (header_num >= 35) {
-      header_num -= 8;
-    } else if (header_num >= 31) {
-      header_num -= 4;
-    }
-    int rec_id = header_num - 27;
-    return rec_id;
-  };
-
-  int rec_id = rec_id_from_header(sig[0]);
+  const int rec_id = (sig.front() - 27) % 4;
   secp256k1_ecdsa_recoverable_signature ecsig;
 
   if (!secp256k1_ecdsa_recoverable_signature_parse_compact(
@@ -112,7 +98,7 @@ Bytes CT_sig_to_pubkey(const Bytes& pubkey, const Bytes& sig) {
 
   secp256k1_pubkey ecpub;
   if (!secp256k1_ecdsa_recover(get_secp256k1_context(), &ecpub, &ecsig,
-                               pubkey.data())) {
+                               digest.data())) {
     throw TapProtoException(TapProtoException::SIG_TO_PUBKEY_FAIL,
                             "CT_sig_to_pubkey fail ecdsa recover");
   }
@@ -129,7 +115,9 @@ Bytes CT_sig_to_pubkey(const Bytes& pubkey, const Bytes& sig) {
 }
 
 bool CT_sig_verify(const Bytes& pubkey, const Bytes& msg, const Bytes& sig) {
-  assert(sig.size() == EC_SIGNATURE_LEN);
+  if (msg.size() != SHA256_LEN || sig.size() != EC_SIGNATURE_LEN ||
+      pubkey.size() != EC_PUBLIC_KEY_LEN)
+    return false;
 
   secp256k1_ecdsa_signature ecsig;
   if (!secp256k1_ecdsa_signature_parse_compact(get_secp256k1_context(), &ecsig,
@@ -150,6 +138,10 @@ bool CT_sig_verify(const Bytes& pubkey, const Bytes& msg, const Bytes& sig) {
 }
 
 Bytes CT_priv_to_pubkey(const Bytes& privkey) {
+  if (privkey.size() != EC_PRIVATE_KEY_LEN) {
+    throw TapProtoException(TapProtoException::INVALID_PRIVKEY,
+                            "Invalid private key length");
+  }
   secp256k1_pubkey ecpub;
   if (!secp256k1_ec_pubkey_create(get_secp256k1_context(), &ecpub,
                                   privkey.data())) {
@@ -169,17 +161,24 @@ Bytes CT_priv_to_pubkey(const Bytes& privkey) {
 
 Bytes CT_bip32_derive(const Bytes& chain_code, const Bytes& master_pub,
                       const std::vector<uint32_t>& path) {
-  if (master_pub.size() == 32) {
-    throw TapProtoException(TapProtoException::INVALID_PUBKEY,
-                            "Expect pubkey but got privkey");
+  static const bc_core::ECCVerifyHandle verify_handle;
+  bc_core::CExtPubKey ckey{};
+  if (chain_code.size() != ckey.chaincode.size() ||
+      master_pub.size() != EC_PUBLIC_KEY_LEN) {
+    throw TapProtoException(TapProtoException::BAD_ARGUMENTS,
+                            "Invalid BIP32 key or chain code length");
   }
-using namespace bc_core;
-  CExtPubKey ckey;
-  std::copy(std::begin(chain_code), std::end(chain_code),
-            std::begin(ckey.chaincode));
   ckey.pubkey.Set(std::begin(master_pub), std::end(master_pub));
+  if (!ckey.pubkey.IsFullyValid()) {
+    throw TapProtoException(TapProtoException::INVALID_PUBKEY,
+                            "Invalid BIP32 public key");
+  }
+  std::copy(chain_code.begin(), chain_code.end(), ckey.chaincode.begin());
   for (auto p : path) {
-    ckey.Derive(ckey, p);
+    if (p >= HARDENED || !ckey.Derive(ckey, p)) {
+      throw TapProtoException(TapProtoException::MALFORMED_BIP32_PATH,
+                              "Cannot derive child public key");
+    }
   }
   return {std::begin(ckey.pubkey), std::end(ckey.pubkey)};
 }

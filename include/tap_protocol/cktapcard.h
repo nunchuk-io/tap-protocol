@@ -95,6 +95,7 @@ class CKTapCard {
  protected:
   StatusResponse FirstLook();
   virtual void Update(const StatusResponse& status);
+  void InvalidateCertificate() noexcept { certs_checked_ = false; }
   std::unique_ptr<Transport> transport_;
 
  private:

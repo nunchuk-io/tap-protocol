@@ -9,6 +9,8 @@ namespace tap_protocol {
 
 std::string Bytes2Hex(const Bytes &msg);
 Bytes Hex2Bytes(const std::string &hex);
+const nlohmann::json::binary_t &RequireBytes(const nlohmann::json &response,
+                                             const char *field, size_t size);
 std::string ToUpper(std::string str);
 
 Bytes XORBytes(const Bytes &a, const Bytes &b);

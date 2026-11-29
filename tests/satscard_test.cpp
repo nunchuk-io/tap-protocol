@@ -32,7 +32,7 @@ TEST_CASE("list slot infos with cvc first time") {
     CHECK_IF(info.status == tap_protocol::Satscard::SlotStatus::UNUSED,
              info.address.empty());
     CHECK_IF(info.status == tap_protocol::Satscard::SlotStatus::SEALED,
-             !info.address.empty());
+             info.address.empty() == (satscard.GetAppletVersion() == "0.9.0"));
     CHECK_IF(info.status == tap_protocol::Satscard::SlotStatus::UNSEALED,
              !info.address.empty() && !info.privkey.empty());
     MESSAGE(json(info).dump(2));
@@ -65,12 +65,12 @@ TEST_CASE("list slot info no cvc") {
     CHECK_IF(info.status == tap_protocol::Satscard::SlotStatus::UNUSED,
              info.address.empty());
     CHECK_IF(info.status == tap_protocol::Satscard::SlotStatus::SEALED,
-             !info.address.empty());
+             info.address.empty() == (satscard.GetAppletVersion() == "0.9.0"));
     CHECK(info.privkey.empty());
     CHECK(info.chain_code.empty());
     CHECK(info.master_pk.empty());
     CHECK_IF(info.status == tap_protocol::Satscard::SlotStatus::SEALED,
-             !info.pubkey.empty());
+             info.pubkey.empty() == (satscard.GetAppletVersion() == "0.9.0"));
     // MESSAGE("slot info no cvc:", json(info).dump(2));
   }
 }
@@ -88,6 +88,9 @@ TEST_CASE("satscard unseal slot") {
       tap_protocol::Satscard::SlotStatus::SEALED) {
     int past = satscard.GetActiveSlotIndex();
     auto unseal = satscard.Unseal("123456");
+    CHECK(!unseal.address.empty());
+    CHECK(unseal.pubkey ==
+          json::binary_t(tap_protocol::CT_priv_to_pubkey(unseal.privkey)));
     int now = satscard.GetActiveSlotIndex();
 
     const tap_protocol::Satscard::Slot expected_new_slot = {
@@ -120,7 +123,8 @@ TEST_CASE("new slot") {
     auto newResponse = satscard.New(tap_protocol::RandomChainCode(), "123456");
 
     CHECK(newResponse.index == satscard.GetActiveSlotIndex());
-    CHECK(!satscard.GetActiveSlot().address.empty());
+    CHECK(satscard.GetActiveSlot().address.empty() ==
+          (satscard.GetAppletVersion() == "0.9.0"));
     CHECK(satscard.GetActiveSlot().status ==
           tap_protocol::Satscard::SlotStatus::SEALED);
     MESSAGE("new:", json(newResponse).dump(2));
@@ -196,10 +200,7 @@ TEST_CASE("certificate check") {
       std::make_unique<CardEmulator>();
   tap_protocol::Satscard satscard(std::move(tp));
 
-#ifndef SKIP_CERTIFICATE_CHECK
-  CHECK_THROWS_AS({ satscard.CertificateCheck(); },
-                  tap_protocol::TapProtoException);
-#endif
+  CHECK(satscard.IsCertsChecked());
 }
 
 TEST_SUITE_END();

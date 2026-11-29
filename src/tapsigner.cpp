@@ -103,7 +103,7 @@ std::string Tapsigner::GetXFP(const std::string& cvc) {
           {"master", true},
       },
       {std::begin(cvc), std::end(cvc)});
-  json::binary_t xpub = resp["xpub"];
+  auto xpub = RequireBytes(resp, "xpub", 78);
   xpub.erase(std::begin(xpub), std::end(xpub) - 33);
 
   Bytes xpub_hash = Hash160(xpub);
@@ -118,8 +118,7 @@ std::string Tapsigner::Xpub(const std::string& cvc, bool master) {
           {"master", master},
       },
       {std::begin(cvc), std::end(cvc)});
-  const Bytes xpub = resp["xpub"].get<json::binary_t>();
-  return EncodeBase58Check(xpub);
+  return EncodeBase58Check(RequireBytes(resp, "xpub", 78));
 }
 
 std::string Tapsigner::Pubkey(const std::string& cvc) {
@@ -139,13 +138,13 @@ std::string Tapsigner::Pubkey(const std::string& cvc) {
                               "Invalid length " + std::to_string(msg.size()));
     }
 
-    const json::binary_t pubkey = read["pubkey"];
+    const auto& pubkey = RequireBytes(read, "pubkey", 33);
     auto pubkey_tmp =
         XORBytes({std::begin(pubkey) + 1, std::end(pubkey)}, session_key);
     pubkey_tmp.insert(std::begin(pubkey_tmp), pubkey.front());
 
     const Bytes msg_sha256 = SHA256(msg);
-    const json::binary_t sig = read["sig"];
+    const auto& sig = RequireBytes(read, "sig", 64);
 
     if (!CT_sig_verify(pubkey_tmp, msg_sha256, sig)) {
       throw TapProtoException(TapProtoException::SIG_VERIFY_ERROR,
