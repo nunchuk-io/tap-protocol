@@ -9,6 +9,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(BUILD_TESTING "Build unit tests" OFF)
 option(BUILD_SHARED_LIB_TAPPROTOCOL "Build as shared library" ON)
+option(LIB_TAPPROTOCOL_USE_BITCOIN_RANDOM "Use the parent Bitcoin Core bitcoin_util RNG" OFF)
 
 set(${PROJECT_NAME}_HEADERS
         include/tap_protocol/cktapcard.h
@@ -27,7 +28,6 @@ set(${PROJECT_NAME}_SOURCES
         src/tapsigner.cpp
         src/satscard.cpp
         src/transport.cpp
-        src/secp256k1_utils.cpp
         src/hash_utils.cpp
         src/hwi_tapsigner.cpp
         )
@@ -44,17 +44,22 @@ endif()
 
 add_subdirectory(contrib/bitcoin-core)
 
-target_link_libraries(${PROJECT_NAME} 
-        PRIVATE bitcoin-core
-        #-fsanitize=undefined -fsanitize=address -fsanitize-address-use-after-scope
-        )
+function(configure_tap_target target)
+    target_link_libraries(${target} PRIVATE bitcoin-core)
+    target_include_directories(${target} PUBLIC ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/contrib/include)
+    target_compile_definitions(${target} PRIVATE TAPPROTOCOL_LIBRARY)
+    if(LIB_TAPPROTOCOL_USE_BITCOIN_RANDOM)
+        if(NOT TARGET bitcoin_util)
+            message(FATAL_ERROR "LIB_TAPPROTOCOL_USE_BITCOIN_RANDOM requires the Bitcoin Core bitcoin_util target")
+        endif()
+        target_link_libraries(${target} PRIVATE bitcoin_util)
+        target_compile_definitions(${target} PRIVATE LIB_TAPPROTOCOL_USE_BITCOIN_RANDOM=1)
+    elseif(WIN32)
+        target_link_libraries(${target} PRIVATE bcrypt)
+    endif()
+endfunction()
 
-target_include_directories(${PROJECT_NAME}
-        PUBLIC ${PROJECT_SOURCE_DIR}/include
-        PUBLIC ${PROJECT_SOURCE_DIR}/contrib/include
-        )
-
-target_compile_definitions(${PROJECT_NAME} PRIVATE TAPPROTOCOL_LIBRARY)
+configure_tap_target(${PROJECT_NAME})
 
 target_compile_options(${PROJECT_NAME} PRIVATE 
        $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra -Wpedantic>
@@ -78,7 +83,10 @@ if (BUILD_TESTING)
             )
     target_link_libraries(test_main ${Boost_LIBRARIES})
 
-    target_compile_definitions(${PROJECT_NAME} PUBLIC SKIP_CERTIFICATE_CHECK)
+    # The emulator uses its own factory root. Keep its trust rule in the test binary.
+    add_library(tap-protocol-emulator STATIC ${${PROJECT_NAME}_SOURCES})
+    configure_tap_target(tap-protocol-emulator)
+    target_compile_definitions(tap-protocol-emulator PRIVATE TAPPROTOCOL_EMULATOR_TEST)
 
     set(files
             tests/transport_test.cpp
@@ -90,8 +98,13 @@ if (BUILD_TESTING)
             )
     foreach (file ${files})
         get_filename_component(testcase ${file} NAME_WE)
-        add_executable(${testcase} ${file} $<TARGET_OBJECTS:test_main>)
-        target_link_libraries(${testcase} ${PROJECT_NAME})
+        add_executable(${testcase} ${file})
+        target_link_libraries(${testcase} test_main)
+        if(testcase MATCHES "^(connection|tapsigner|hwi_tapsigner|satscard)_test$")
+            target_link_libraries(${testcase} tap-protocol-emulator)
+        else()
+            target_link_libraries(${testcase} ${PROJECT_NAME})
+        endif()
         target_include_directories(${testcase} PUBLIC
                 "${PROJECT_SOURCE_DIR}/tests/contrib/doctest"
                 "${PROJECT_SOURCE_DIR}/include"

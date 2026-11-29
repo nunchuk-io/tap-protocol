@@ -274,10 +274,25 @@ dispatch_semaphore_t semaphore;
 
 ```
 
+SATSCARD firmware 0.9.0 cannot attest a sealed slot's public key. Its sealed
+slots return an empty address and public key. Unsealing returns the address
+derived from the released private key.
+
+Standalone builds use the operating system random generator. Embedding projects
+with Bitcoin Core's `bitcoin_util` target can set
+`LIB_TAPPROTOCOL_USE_BITCOIN_RANDOM=ON` before adding this subdirectory to use
+`GetStrongRandBytes`.
+
 ## Contributing
 
 ### Install emulator
 See [https://github.com/coinkite/coinkite-tap-proto/tree/master/emulator](https://github.com/coinkite/coinkite-tap-proto/tree/master/emulator)
+
+Run the emulator on testnet with its default seed (42). Use
+`ecard.py --testnet emulate -t` for TAPSIGNER and `ecard.py --testnet emulate`
+for SATSCARD. For modern SATSCARD, emulator revisions that test only
+`self.cur_slot.is_sealed` in `cmd_check` must also test `self.cur_slot.is_used`
+before appending the slot key, as required by the protocol for an unused slot.
 
 ### Build & run tests
 ```

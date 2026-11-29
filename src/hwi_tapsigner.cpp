@@ -42,20 +42,16 @@ static CExtPubKey DecodeExtPubKey(HWITapsigner::Chain chain,
                                   const std::string &str) {
   CExtPubKey key;
   std::vector<unsigned char> data;
-  if (DecodeBase58Check(str, data, 78)) {
+  if (DecodeBase58Check(str, data, 78) && data.size() == 78) {
     const auto &prefix = GetBase58Prefix(chain);
-#ifdef SKIP_BASE58_PREFIX_CHECK
-    key.Decode(data.data() + std::size(prefix));
-    return key;
-#else
-    if (data.size() == BIP32_EXTKEY_SIZE + std::size(prefix) &&
-        std::equal(std::begin(prefix), std::end(prefix), data.begin())) {
-      key.Decode(data.data() + std::size(prefix));
-      return key;
+#ifndef SKIP_BASE58_PREFIX_CHECK
+    if (!std::equal(std::begin(prefix), std::end(prefix), data.begin())) {
+      throw TapProtoException(TapProtoException::INVALID_PUBKEY,
+                              "Invalid pubkey prefix");
     }
-    throw TapProtoException(TapProtoException::INVALID_PUBKEY,
-                            "Invalid pubkey prefix");
 #endif
+    key.Decode(data.data() + std::size(prefix));
+    if (key.pubkey.IsCompressed() && key.pubkey.IsFullyValid()) return key;
   }
   throw TapProtoException(TapProtoException::INVALID_PUBKEY,
                           "Invalid pubkey decode base58");
@@ -261,19 +257,13 @@ std::string HWITapsignerImpl::SignTx(const std::string &base64_psbt) {
     auto &txin = blank_tx.vin[i];
     auto &psbt_in = tx.inputs[i];
     CTxOut utxo;
-    if (!psbt_in.witness_utxo.IsNull()) {
-      utxo = psbt_in.witness_utxo;
-    }
-    if (psbt_in.non_witness_utxo && !psbt_in.non_witness_utxo->IsNull()) {
-      if (txin.prevout.hash != psbt_in.non_witness_utxo->GetHash()) {
-        throw TapProtoException(
-            TapProtoException::PSBT_INVALID,
-            "Input has a non_witness_utxo with the wrong hash");
-      }
-      utxo = psbt_in.non_witness_utxo->vout[txin.prevout.n];
-    }
-    if (utxo.IsNull()) {
+    if (!psbt_in.non_witness_utxo && psbt_in.witness_utxo.IsNull()) {
       continue;
+    }
+    if (!tx.GetInputUTXO(utxo, i) || utxo.IsNull() ||
+        (!psbt_in.witness_utxo.IsNull() && psbt_in.witness_utxo != utxo)) {
+      throw TapProtoException(TapProtoException::PSBT_INVALID,
+                              "Invalid or inconsistent input UTXO");
     }
     auto scriptcode = utxo.scriptPubKey;
     bool p2sh = false;

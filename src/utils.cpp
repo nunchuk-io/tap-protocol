@@ -1,7 +1,6 @@
 #include <algorithm>
 #include <cctype>
 #include <climits>
-#include <random>
 #include <string>
 #include <vector>
 #include "tap_protocol/utils.h"
@@ -10,8 +9,12 @@
 
 #ifdef LIB_TAPPROTOCOL_USE_BITCOIN_RANDOM
 #include <span>
-void GetRandBytes(std::span<unsigned char> bytes) noexcept;
 void GetStrongRandBytes(std::span<unsigned char> bytes) noexcept;
+#elif defined(_WIN32)
+#include <windows.h>
+#include <bcrypt.h>
+#else
+#include <fstream>
 #endif
 
 namespace tap_protocol {
@@ -20,6 +23,17 @@ std::string Bytes2Hex(const Bytes &msg) { return HexStr(msg); }
 
 Bytes Hex2Bytes(const std::string &hex) { return ParseHex(hex); }
 
+const nlohmann::json::binary_t &RequireBytes(const nlohmann::json &response,
+                                             const char *field, size_t size) {
+  auto it = response.find(field);
+  if (it == response.end() || !it->is_binary() ||
+      it->get_binary().size() != size) {
+    throw TapProtoException(TapProtoException::INVALID_CARD,
+                            std::string("Invalid card field: ") + field);
+  }
+  return it->get_binary();
+}
+
 std::string ToUpper(std::string str) {
   std::transform(std::begin(str), std::end(str), std::begin(str),
                  [](char c) { return std::toupper(c); });
@@ -27,7 +41,10 @@ std::string ToUpper(std::string str) {
 }
 
 Bytes XORBytes(const Bytes &a, const Bytes &b) {
-  assert(a.size() == b.size());
+  if (a.size() != b.size()) {
+    throw TapProtoException(TapProtoException::BAD_ARGUMENTS,
+                            "XOR length mismatch");
+  }
   Bytes result(a.size());
   for (size_t i = 0; i < a.size(); ++i) {
     result[i] = a[i] ^ b[i];
@@ -134,32 +151,36 @@ std::vector<uint32_t> Str2Path(const std::string &path) {
 
 Bytes PickNonce() { return RandomBytes(USER_NONCE_SIZE); }
 
+Bytes RandomBytes(size_t size) {
+  Bytes result(size);
+  if (result.empty()) return result;
 #ifdef LIB_TAPPROTOCOL_USE_BITCOIN_RANDOM
-Bytes RandomBytes(size_t size) {
-  Bytes result(size);
-  auto *pos = result.data();
-  // bitcoin can only generates up to 32 bytes
-  for (int left = size; left > 0;) {
-    int len = left >= 32 ? 32 : left;
-    // TODO (giahuy): consider using GetStrongRandBytes
-    ::GetRandBytes(std::span<unsigned char>(pos, len));
-    pos += len;
-    left -= len;
+  std::span<unsigned char> remaining(result);
+  while (!remaining.empty()) {
+    auto chunk = remaining.first(std::min<size_t>(remaining.size(), 32));
+    ::GetStrongRandBytes(chunk);
+    remaining = remaining.subspan(chunk.size());
   }
-  return result;
-}
+#elif defined(_WIN32)
+  for (size_t offset = 0; offset < size;) {
+    const auto len =
+        static_cast<ULONG>(std::min<size_t>(size - offset, ULONG_MAX));
+    if (BCryptGenRandom(nullptr, result.data() + offset, len,
+                        BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
+      throw TapProtoException(TapProtoException::DEFAULT_ERROR,
+                              "OS random generator failed");
+    }
+    offset += len;
+  }
 #else
-using random_bytes_engine =
-    std::independent_bits_engine<std::default_random_engine, CHAR_BIT,
-                                 unsigned char>;
-static random_bytes_engine rbe(std::random_device{}());
-
-Bytes RandomBytes(size_t size) {
-  Bytes result(size);
-  std::generate(std::begin(result), std::end(result), std::ref(rbe));
+  std::ifstream random("/dev/urandom", std::ios::binary);
+  if (!random.read(reinterpret_cast<char *>(result.data()), result.size())) {
+    throw TapProtoException(TapProtoException::DEFAULT_ERROR,
+                            "OS random generator failed");
+  }
+#endif
   return result;
 }
-#endif
 
 Bytes RandomChainCode() { return SHA256d(RandomBytes(128)); }
 
@@ -169,7 +190,12 @@ void VerifyCerts(const nlohmann::json::binary_t &card_nonce,
                  const std::vector<nlohmann::json::binary_t> &cert_chain,
                  const nlohmann::json::binary_t &signature,
                  const nlohmann::json::binary_t &slot_pubkey) {
-  assert(cert_chain.size() >= 2);
+  if (cert_chain.size() < 2 || card_nonce.size() != CARD_NONCE_SIZE ||
+      my_nonce.size() != USER_NONCE_SIZE ||
+      (!slot_pubkey.empty() && slot_pubkey.size() != 33)) {
+    throw TapProtoException(TapProtoException::INVALID_CARD,
+                            "Invalid certificate data");
+  }
 
   Bytes msg;
   msg.reserve(std::size(OPENDIME) + card_nonce.size() + my_nonce.size() +
@@ -178,13 +204,7 @@ void VerifyCerts(const nlohmann::json::binary_t &card_nonce,
   msg.insert(std::end(msg), std::begin(card_nonce), std::end(card_nonce));
   msg.insert(std::end(msg), std::begin(my_nonce), std::end(my_nonce));
 
-  if (msg.size() != std::size(OPENDIME) + CARD_NONCE_SIZE + USER_NONCE_SIZE) {
-    throw TapProtoException(TapProtoException::INVALID_CARD,
-                            "Invalid msg size " + std::to_string(msg.size()));
-  }
-
   if (!slot_pubkey.empty()) {
-    assert(slot_pubkey.size() == 33);
     msg.insert(std::end(msg), std::begin(slot_pubkey), std::end(slot_pubkey));
   }
 
@@ -200,9 +220,15 @@ void VerifyCerts(const nlohmann::json::binary_t &card_nonce,
     pubkey = CT_sig_to_pubkey(SHA256(pubkey), sig);
   }
 
-  if (std::equal(std::begin(pubkey), std::end(pubkey),
-                 std::begin(FACTORY_ROOT_KEY), std::end(FACTORY_ROOT_KEY))) {
-    //"Root Factory Certificate";
+#ifdef TAPPROTOCOL_EMULATOR_TEST
+  // Coinkite emulator's factory public key with its default RNG seed (42).
+  static const auto factory_root = Hex2Bytes(
+      "022b6750a0c09f632df32afc5bef66568667e04b2e0f57cb8640ac5a040179442b");
+#else
+  const auto &factory_root = FACTORY_ROOT_KEY;
+#endif
+  if (std::equal(pubkey.begin(), pubkey.end(), std::begin(factory_root),
+                 std::end(factory_root))) {
     return;
   }
 

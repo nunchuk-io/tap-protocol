@@ -37,3 +37,14 @@ TEST_CASE("random bytes") {
   CHECK(!(r1 == r2));
   CHECK(!(r2 == r3));
 }
+
+TEST_CASE("cryptographic helpers reject invalid lengths in Release builds") {
+  using namespace tap_protocol;
+  const auto [priv, pub] = CT_pick_keypair();
+  const Bytes digest(32);
+  CHECK_FALSE(CT_sig_verify(pub, digest, {}));
+  CHECK_THROWS_AS(CT_sig_to_pubkey(digest, {}), TapProtoException);
+  CHECK_THROWS_AS(CT_bip32_derive({}, pub, {0}), TapProtoException);
+  CHECK_THROWS_AS(XORBytes(digest, {}), TapProtoException);
+  CHECK(CT_bip32_derive(digest, pub, {}).size() == 33);
+}

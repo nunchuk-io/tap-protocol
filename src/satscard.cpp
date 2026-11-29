@@ -1,5 +1,4 @@
 #include "base58.h"
-#include "pubkey.h"
 #include "support/cleanse.h"
 #include "util/strencodings.h"
 #include "tap_protocol/cktapcard.h"
@@ -9,11 +8,9 @@
 
 namespace tap_protocol {
 using namespace bc_core;
-static const ECCVerifyHandle verify_handle;
 
 static std::string render_address(const Bytes& pubkey, bool testnet = false) {
-  const Bytes witprog =
-      Hash160(pubkey.size() == 32 ? CT_priv_to_pubkey(pubkey) : pubkey);
+  const Bytes witprog = Hash160(pubkey);
   Bytes input{0};
   input.reserve(1 + witprog.size() * 8 / 5);
   bool ret = ConvertBits<8, 5, true>([&](int v) { input.push_back(v); },
@@ -42,8 +39,8 @@ static auto recover_address(const json& status, const json& read,
                             "Invalid msg size " + std::to_string(msg.size()));
   }
 
-  const Bytes pubkey = read["pubkey"].get<json::binary_t>();
-  if (!CT_sig_verify(pubkey, SHA256(msg), read["sig"].get<json::binary_t>())) {
+  const auto& pubkey = RequireBytes(read, "pubkey", 33);
+  if (!CT_sig_verify(pubkey, SHA256(msg), RequireBytes(read, "sig", 64))) {
     throw TapProtoException(TapProtoException::SIG_VERIFY_ERROR,
                             "Bad sig in recover_address");
   }
@@ -61,8 +58,7 @@ static auto recover_address(const json& status, const json& read,
   static constexpr int ADDR_TRIM = 12;
 
   if (!(left.size() == right.size() && left.size() == ADDR_TRIM &&
-        addr.find(left) != std::string::npos &&
-        addr.find(right) != std::string::npos)) {
+        addr.starts_with(left) && addr.ends_with(right))) {
     throw TapProtoException(TapProtoException::DEFAULT_ERROR,
                             "Corrupt response");
   }
@@ -86,6 +82,11 @@ static std::string EncodeSecret(const Bytes& privkey, bool is_testnet) {
 static auto verify_master_pubkey(const Bytes& pub, const Bytes& sig,
                                  const Bytes& chain_code, const Bytes& my_nonce,
                                  const Bytes& card_nonce) {
+  if (card_nonce.size() != CARD_NONCE_SIZE ||
+      my_nonce.size() != USER_NONCE_SIZE || chain_code.size() != 32) {
+    throw TapProtoException(TapProtoException::INVALID_CARD,
+                            "Invalid derivation response lengths");
+  }
   Bytes msg;
   msg.reserve(std::size(OPENDIME) + card_nonce.size() + my_nonce.size() +
               chain_code.size());
@@ -93,12 +94,6 @@ static auto verify_master_pubkey(const Bytes& pub, const Bytes& sig,
   msg.insert(std::end(msg), std::begin(card_nonce), std::end(card_nonce));
   msg.insert(std::end(msg), std::begin(my_nonce), std::end(my_nonce));
   msg.insert(std::end(msg), std::begin(chain_code), std::end(chain_code));
-
-  if (msg.size() !=
-      std::size(OPENDIME) + CARD_NONCE_SIZE + USER_NONCE_SIZE + 32) {
-    throw TapProtoException(TapProtoException::DEFAULT_ERROR,
-                            "Invalid msg size " + std::to_string(msg.size()));
-  }
 
   if (!CT_sig_verify(pub, SHA256(msg), sig)) {
     throw TapProtoException(TapProtoException::SIG_VERIFY_ERROR,
@@ -131,17 +126,14 @@ Satscard::Satscard(std::unique_ptr<Transport> transport)
         "Incorrect device type detected. Please try again.");
   }
 
-  if (GetActiveSlotStatus() == SlotStatus::SEALED) {
-    RenderActiveSlotAddress(st);
-  }
-  CertificateCheck();
+  RenderActiveSlotAddress(st);
 }
 
 void Satscard::RenderActiveSlotAddress(const StatusResponse& status) {
-  if (status.addr.empty()) {
-    address_.clear();
-    render_address_.clear();
-    active_slot_pubkey_.clear();
+  // Firmware 0.9.0 can authenticate the card, but cannot attest its deposit
+  // key.
+  if (status.addr.empty() || GetAppletVersion() == "0.9.0") {
+    CKTapCard::CertificateCheck();
     return;
   }
   const auto nonce = json::binary_t(PickNonce());
@@ -150,21 +142,19 @@ void Satscard::RenderActiveSlotAddress(const StatusResponse& status) {
       {"nonce", nonce},
   });
   auto [pubkey, addr] = recover_address(status, read, nonce);
-  render_address_ = addr;
-  active_slot_pubkey_ = pubkey;
 
   const auto my_nonce = json::binary_t(PickNonce());
-  const Bytes card_nonce = read["card_nonce"].get<json::binary_t>();
+  const auto& card_nonce = RequireBytes(read, "card_nonce", CARD_NONCE_SIZE);
   const json rr = Send({
       {"cmd", "derive"},
       {"nonce", my_nonce},
   });
 
-  const auto chain_code = rr["chain_code"].get<json::binary_t>();
+  const auto& chain_code = RequireBytes(rr, "chain_code", 32);
 
   const Bytes master_pub = verify_master_pubkey(
-      rr["master_pubkey"].get<json::binary_t>(),
-      rr["sig"].get<json::binary_t>(), chain_code, my_nonce, card_nonce);
+      RequireBytes(rr, "master_pubkey", 33), RequireBytes(rr, "sig", 64),
+      chain_code, my_nonce, card_nonce);
 
   std::string derived_addr =
       verify_derive_address(chain_code, master_pub, IsTestnet());
@@ -172,13 +162,32 @@ void Satscard::RenderActiveSlotAddress(const StatusResponse& status) {
     throw TapProtoException(TapProtoException::DEFAULT_ERROR,
                             "Card did not derive address as expected");
   }
+  CKTapCard::CertificateCheck(pubkey);
+  render_address_ = std::move(addr);
+  active_slot_pubkey_ = std::move(pubkey);
 }
 
 void Satscard::Update(const CKTapCard::StatusResponse& status) {
+  if (status.slots.size() != 2 || status.slots[0] < 0 ||
+      status.slots[0] > status.slots[1] || status.slots[1] < 1 ||
+      status.slots[1] > 256 ||
+      (status.slots[0] == status.slots[1] && !status.addr.empty())) {
+    throw TapProtoException(TapProtoException::INVALID_SLOT,
+                            "Invalid SATSCARD slots");
+  }
   CKTapCard::Update(status);
+  if (status.slots[0] != active_slot_ || status.addr != address_) {
+    InvalidateCertificate();
+  }
   active_slot_ = status.slots[0];
   num_slots_ = status.slots[1];
   address_ = status.addr;
+  if (!IsCertsChecked()) {
+    render_address_.clear();
+    active_slot_pubkey_.clear();
+    // FirstLook initializes the card identity after the initial status update.
+    if (!GetIdent().empty()) RenderActiveSlotAddress(status);
+  }
 }
 
 Satscard::Slot Satscard::Unseal(const std::string& cvc) {
@@ -203,20 +212,30 @@ Satscard::Slot Satscard::Unseal(const std::string& cvc) {
       },
       {std::begin(cvc), std::end(cvc)});
 
+  const Bytes privkey =
+      XORBytes(RequireBytes(resp, "privkey", 32), session_key);
+  const json::binary_t pubkey = CT_priv_to_pubkey(privkey);
+  if (resp.at("slot") != target || RequireBytes(resp, "pubkey", 33) != pubkey ||
+      (!active_slot_pubkey_.empty() && active_slot_pubkey_ != pubkey)) {
+    throw TapProtoException(TapProtoException::INVALID_CARD,
+                            "Inconsistent unsealed slot");
+  }
   auto result = Slot{
-      resp["slot"],
+      target,
       SlotStatus::UNSEALED,
-      render_address_,
-      XORBytes(resp["privkey"].get<json::binary_t>(), session_key),
-      active_slot_pubkey_ = resp["pubkey"],
-      XORBytes(resp["master_pk"].get<json::binary_t>(), session_key),
-      resp["chain_code"],
+      render_address(pubkey, IsTestnet()),
+      privkey,
+      pubkey,
+      XORBytes(RequireBytes(resp, "master_pk", 32), session_key),
+      RequireBytes(resp, "chain_code", 32),
   };
 
   // move to next slot 'unused' or used up
-  active_slot_ = resp["slot"].get<int>() + 1;
-  // also clear address
-  RenderActiveSlotAddress({});
+  active_slot_ = target + 1;
+  address_.clear();
+  render_address_.clear();
+  active_slot_pubkey_.clear();
+  InvalidateCertificate();
 
   return result;
 }
@@ -234,22 +253,17 @@ Satscard::Slot Satscard::New(const Bytes& chain_code, const std::string& cvc) {
         "Slot has been used already. Unseal it, and move to next");
   }
   auto resp = CKTapCard::New(chain_code, cvc, target);
-  RenderActiveSlotAddress(Status());
-  active_slot_ = resp.slot;
+  InvalidateCertificate();
+  auto st = Status();
+  if (resp.slot != target || active_slot_ != target || st.addr.empty()) {
+    throw TapProtoException(TapProtoException::INVALID_SLOT,
+                            "Unexpected new slot");
+  }
   return GetActiveSlot();
 }
 
 void Satscard::CertificateCheck() {
-  if (GetAppletVersion() != "0.9.0" &&
-      GetActiveSlotStatus() == SlotStatus::SEALED) {
-    const auto read = Send({
-        {"cmd", "read"},
-        {"nonce", json::binary_t(PickNonce())},
-    });
-    CKTapCard::CertificateCheck(read["pubkey"].get<json::binary_t>());
-  } else {
-    CKTapCard::CertificateCheck();
-  }
+  if (!IsCertsChecked()) Status();
 }
 
 Satscard::Slot Satscard::GetSlot(int slot, const std::string& cvc) {
@@ -289,14 +303,15 @@ Satscard::Slot Satscard::GetSlot(int slot, const std::string& cvc) {
       },
       {std::begin(cvc), std::end(cvc)});
 
+  const auto& pubkey = RequireBytes(dump, "pubkey", 33);
   return Slot{
-      dump["slot"],
+      dump.at("slot"),
       SlotStatus::UNSEALED,
-      render_address(dump["pubkey"].get<json::binary_t>(), IsTestnet()),
-      XORBytes(dump["privkey"].get<json::binary_t>(), session_key),
-      dump["pubkey"].get<json::binary_t>(),
-      XORBytes(dump["master_pk"].get<json::binary_t>(), session_key),
-      dump["chain_code"],
+      render_address(pubkey, IsTestnet()),
+      XORBytes(RequireBytes(dump, "privkey", 32), session_key),
+      pubkey,
+      XORBytes(RequireBytes(dump, "master_pk", 32), session_key),
+      RequireBytes(dump, "chain_code", 32),
   };
 }
 
@@ -313,6 +328,10 @@ std::vector<Satscard::Slot> Satscard::ListSlots(const std::string& cvc,
 }
 
 Satscard::Slot Satscard::GetActiveSlot() const {
+  if (GetActiveSlotStatus() == SlotStatus::SEALED && !IsCertsChecked()) {
+    throw TapProtoException(TapProtoException::INVALID_CARD,
+                            "Slot verification required");
+  }
   if (active_slot_ == num_slots_) {
     throw TapProtoException(TapProtoException::INVALID_SLOT, "Card is used up");
   }
